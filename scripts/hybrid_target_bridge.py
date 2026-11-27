@@ -154,6 +154,9 @@ class HybridTargetBridge(Node):
             self.declare_parameter(
                 "twist_topic", "/hybrid_target/twist").value
         )
+        self.marker_lifetime = float(
+            self.declare_parameter("marker_lifetime", 0.5).value
+        )
         self.target_length = float(
             self.declare_parameter("target_length", 0.52).value
         )
@@ -203,6 +206,12 @@ class HybridTargetBridge(Node):
         self.heading_jump_tolerance = float(
             self.declare_parameter(
                 "heading_jump_tolerance", 0.70).value
+        )
+        self.freeze_duration = float(
+            self.declare_parameter("freeze_duration", 3.0).value
+        )
+        self.min_anchor_measurements = int(
+            self.declare_parameter("min_anchor_measurements", 3).value
         )
         self.prefer_velocity_heading = bool(
             self.declare_parameter("prefer_velocity_heading", True).value
@@ -264,6 +273,16 @@ class HybridTargetBridge(Node):
         ):
             raise ValueError(
                 "heading_jump_tolerance must be finite and positive")
+        if not math.isfinite(self.freeze_duration) or self.freeze_duration < 0.0:
+            raise ValueError("freeze_duration must be finite and nonnegative")
+        if self.min_anchor_measurements < 1:
+            raise ValueError("min_anchor_measurements must be positive")
+        if (
+            not math.isfinite(self.marker_lifetime)
+            or self.marker_lifetime < 0.0
+        ):
+            raise ValueError(
+                "marker_lifetime must be finite and nonnegative")
         if (
             not math.isfinite(self.velocity_heading_min_speed)
             or self.velocity_heading_min_speed < 0.0
@@ -304,6 +323,12 @@ class HybridTargetBridge(Node):
         self.velocity_heading_candidate = None
         self.velocity_heading_candidate_count = 0
         self.last_tag_world = None
+        self.measurement_count = 0
+        self.frozen = False
+        self.freeze_deadline = None
+        self._settle_count = 0
+        self._settle_sum_x = 0.0
+        self._settle_sum_y = 0.0
         self.last_publish_time = self.get_clock().now()
 
         self.publisher = self.create_publisher(
@@ -328,6 +353,15 @@ class HybridTargetBridge(Node):
             "混合闭环桥接已启动：第一条有效二维码将目标锁定到 odom，"
             "随后根据虚拟自车运动生成新的相对观测。"
         )
+        if self.freeze_duration > 0.0:
+            self.get_logger().info(
+                f"目标位姿将在锚定后 {self.freeze_duration:.1f}s 内取平均，"
+                "之后整体冻结（位置、朝向、红块、对接轴线、对接点都不再变）。"
+            )
+        else:
+            self.get_logger().info(
+                "freeze_duration=0：目标位姿持续实时更新（适用于移动目标）。"
+            )
         self.get_logger().info(
             f"目标二维码安装：rear_face={self.tag_on_rear_face}, "
             f"tag_x={self.tag_x:.3f} m"
@@ -359,6 +393,12 @@ class HybridTargetBridge(Node):
         self.velocity_heading_candidate = None
         self.velocity_heading_candidate_count = 0
         self.last_tag_world = None
+        self.measurement_count = 0
+        self.frozen = False
+        self.freeze_deadline = None
+        self._settle_count = 0
+        self._settle_sum_x = 0.0
+        self._settle_sum_y = 0.0
         self.target_world_yaw = float(
             self.get_parameter("target_world_yaw").value)
         self.target_velocity_world = [0.0, 0.0]
@@ -368,6 +408,7 @@ class HybridTargetBridge(Node):
         p = msg.point
         if all(math.isfinite(v) for v in (p.x, p.y, p.z)):
             self.measurement = (p.x, p.y, p.z)
+            self.measurement_count += 1
             if self.first_measurement_time is None:
                 self.first_measurement_time = self.get_clock().now()
             if self.anchored:
@@ -395,19 +436,30 @@ class HybridTargetBridge(Node):
     def try_anchor(self):
         if self.anchored or self.measurement is None or self.ego_pose is None:
             return
+        # 至少累积多次有效测量，避免单帧误检就让红色目标车提前出现。
+        if self.measurement_count < self.min_anchor_measurements:
+            return
         if self.use_measured_target_heading:
             now = self.get_clock().now()
-            yaw_ready = False
-            if self.measurement_yaw_camera is not None and self.last_yaw_time is not None:
-                yaw_age = (now - self.last_yaw_time).nanoseconds * 1e-9
-                yaw_ready = yaw_age <= self.heading_timeout
-            if not yaw_ready and self.first_measurement_time is not None:
-                measurement_age = (
-                    now - self.first_measurement_time).nanoseconds * 1e-9
-                if measurement_age < self.heading_wait_timeout:
-                    return
+            if self.measurement_yaw_camera is None or self.last_yaw_time is None:
+                return
+            yaw_age = (now - self.last_yaw_time).nanoseconds * 1e-9
+            if yaw_age > self.heading_timeout:
+                return
 
         self.anchor_ego_pose = self.ego_pose
+        # 建立"采集 -> 平均 -> 冻结"窗口：先于首次更新建立，使首帧也计入平均。
+        self.frozen = False
+        self._settle_count = 0
+        self._settle_sum_x = 0.0
+        self._settle_sum_y = 0.0
+        if self.freeze_duration > 0.0:
+            self.freeze_deadline = (
+                self.get_clock().now()
+                + rclpy.duration.Duration(seconds=self.freeze_duration)
+            )
+        else:
+            self.freeze_deadline = None
         self.update_target_heading_from_measurement()
         self.update_target_from_measurement()
         self.anchored = True
@@ -425,6 +477,8 @@ class HybridTargetBridge(Node):
             or self.anchor_ego_pose is None
             or self.last_yaw_time is None
         ):
+            return
+        if self.frozen:
             return
         if (
             self.prefer_velocity_heading
@@ -490,6 +544,8 @@ class HybridTargetBridge(Node):
     def update_target_from_measurement(self):
         """Update the odom target from a fixed-camera QR observation."""
 
+        if self.frozen:
+            return
         if self.measurement is None or self.anchor_ego_pose is None:
             return
         if self.use_measured_target_heading:
@@ -517,6 +573,11 @@ class HybridTargetBridge(Node):
             self.tag_yaw,
             self.target_world_yaw,
         )
+        # 冻结窗口内累积位置平均，3 秒后一次性锁死目标位姿。
+        if self.freeze_deadline is not None:
+            self._settle_sum_x += target_x
+            self._settle_sum_y += target_y
+            self._settle_count += 1
         now_seconds = self.get_clock().now().nanoseconds * 1e-9
         if self.last_tag_world is not None and self.last_measurement_time is not None:
             tag_dt = now_seconds - self.last_measurement_time
@@ -606,11 +667,38 @@ class HybridTargetBridge(Node):
         )
         self.target_world_yaw = self.velocity_heading_world
 
+    def maybe_freeze(self, now):
+        """到达冻结窗口后，用窗口内平均位置锁死目标位姿，后续不再更新。"""
+
+        if self.frozen or not self.anchored or self.freeze_deadline is None:
+            return
+        if now < self.freeze_deadline:
+            return
+        if self._settle_count >= self.min_anchor_measurements:
+            self.target_world[0] = self._settle_sum_x / self._settle_count
+            self.target_world[1] = self._settle_sum_y / self._settle_count
+        self.target_velocity_world = [0.0, 0.0]
+        self.frozen = True
+        self.get_logger().info(
+            f"目标位姿已冻结（{self.freeze_duration:.1f}s 平均，"
+            f"样本 {self._settle_count}）："
+            f"x={self.target_world[0]:.3f}, y={self.target_world[1]:.3f}, "
+            f"yaw={self.target_world_yaw:.3f}"
+        )
+
     def on_timer(self):
         now = self.get_clock().now()
         dt = (now - self.last_publish_time).nanoseconds / 1e9
         self.last_publish_time = now
+        self.maybe_freeze(now)
         if not self.anchored or self.ego_pose is None:
+            self.publish_target_clear(now)
+            return
+
+        if not self.frozen and self.freeze_deadline is not None:
+            # 采集期内不发布目标位姿/红块：冻结后一次性给出，
+            # 避免自车追一个还在收敛（平均）的目标而左右摆。
+            self.publish_target_clear(now)
             return
 
         if not self.live_target_update and abs(self.target_speed) > 1e-6:
@@ -624,6 +712,7 @@ class HybridTargetBridge(Node):
         observed_target = list(self.target_world)
         if (
             self.live_target_update
+            and not self.frozen
             and self.last_measurement_time is not None
             and self.prediction_timeout > 0.0
         ):
@@ -676,10 +765,23 @@ class HybridTargetBridge(Node):
         marker.scale.x = self.target_length
         marker.scale.y = self.target_width
         marker.scale.z = self.target_height
+        marker.lifetime = rclpy.duration.Duration(
+            seconds=self.marker_lifetime).to_msg()
         marker.color.r = 0.90
         marker.color.g = 0.25
         marker.color.b = 0.20
         marker.color.a = 0.90
+        self.marker_publisher.publish(MarkerArray(markers=[marker]))
+
+    def publish_target_clear(self, stamp):
+        """未锁定时删除目标标记，避免红色目标车残留或提前出现。"""
+
+        marker = Marker()
+        marker.header.stamp = stamp.to_msg()
+        marker.header.frame_id = "odom"
+        marker.ns = "target"
+        marker.id = 0
+        marker.action = Marker.DELETE
         self.marker_publisher.publish(MarkerArray(markers=[marker]))
 
     def publish_target_pose(self, stamp, target_position):

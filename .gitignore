@@ -6,3 +6,4 @@ install/
 log/
 .pytest_cache/
 .DS_Store
+tmp/

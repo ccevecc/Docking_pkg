@@ -88,7 +88,9 @@ install(TARGETS
 install(PROGRAMS
   scripts/aruco_to_docking_adapter.py
   scripts/hybrid_target_bridge.py
+  scripts/docking_algorithm.py
   scripts/odom_docking_controller.py
+  scripts/static_target_publisher.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -103,6 +105,9 @@ if(BUILD_TESTING)
   ament_lint_auto_find_test_dependencies()
   ament_add_pytest_test(test_hybrid_target_bridge
     test/test_hybrid_target_bridge.py
+  )
+  ament_add_pytest_test(test_docking_algorithm
+    test/test_docking_algorithm.py
   )
 endif()
 
