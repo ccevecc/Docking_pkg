@@ -89,6 +89,8 @@ install(PROGRAMS
   scripts/aruco_to_docking_adapter.py
   scripts/hybrid_target_bridge.py
   scripts/docking_algorithm.py
+  scripts/line_estimator.py
+  scripts/moving_target_publisher.py
   scripts/odom_docking_controller.py
   scripts/static_target_publisher.py
   DESTINATION lib/${PROJECT_NAME}
@@ -108,6 +110,9 @@ if(BUILD_TESTING)
   )
   ament_add_pytest_test(test_docking_algorithm
     test/test_docking_algorithm.py
+  )
+  ament_add_pytest_test(test_line_estimator
+    test/test_line_estimator.py
   )
 endif()
 

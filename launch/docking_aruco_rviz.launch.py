@@ -34,6 +34,7 @@ def generate_launch_description():
     mounting_yaw_offset = LaunchConfiguration("mounting_yaw_offset")
     prefer_velocity_heading = LaunchConfiguration("prefer_velocity_heading")
     live_target_update = LaunchConfiguration("live_target_update")
+    freeze_duration = LaunchConfiguration("freeze_duration")
     camera_mount_x = LaunchConfiguration("camera_mount_x")
     camera_mount_y = LaunchConfiguration("camera_mount_y")
     camera_mount_z = LaunchConfiguration("camera_mount_z")
@@ -98,7 +99,7 @@ def generate_launch_description():
                 "heading_wait_timeout": 0.25,
                 "heading_jump_tolerance": 0.70,
                 "min_anchor_measurements": 3,
-                "freeze_duration": 3.0,
+                "freeze_duration": freeze_duration,
                 "prefer_velocity_heading": prefer_velocity_heading,
                 "velocity_heading_min_speed": 0.06,
                 "velocity_heading_filter_alpha": 0.30,
@@ -204,7 +205,7 @@ def generate_launch_description():
                 "align_inplace_heading_threshold": 0.50,
                 # BACK_UP（近距离横向偏差过大时先后退再接近）
                 "backup_speed": 0.20,
-                "backup_target_distance": 2.00,
+                "backup_target_distance": 2.80,
                 "backup_lateral_trigger": 0.05,
                 "backup_converge_factor": 2.0,
                 "backup_heading_gate": 0.6,
@@ -236,6 +237,19 @@ def generate_launch_description():
                 "control_period": 0.05,
                 "pose_filter_window": 10,
                 "pose_filter_min_samples": 3,
+                # 轨迹拼接 + 滚动规划（100ms）
+                "path_mode": "quintic",
+                "planning_period": 0.10,
+                "planning_delay": 0.02,
+                "stitch_enabled": True,
+                "max_pose_jump": 0.08,
+                "max_yaw_jump": 0.15,
+                # 平滑
+                "ego_yaw_rate_filter_alpha": 0.25,
+                "output_omega_filter_alpha": 0.35,
+                "lookahead_filter_alpha": 0.40,
+                "ego_pose_filter_window": 5,
+                "ego_pose_filter_min_samples": 3,
             },
         ],
     )
@@ -330,6 +344,14 @@ def generate_launch_description():
                 "live_target_update",
                 default_value="true",
                 description="是否用后续二维码运动实时更新 odom 目标位置",
+            ),
+            DeclareLaunchArgument(
+                "freeze_duration",
+                default_value="3.0",
+                description=(
+                    "目标位姿冻结时长（s）。>0=锚定后平均该时长再整体锁死（静态目标去噪，推荐）；"
+                    "0.0=持续实时更新（仅移动目标用，静态目标会暴露二维码航向噪声）"
+                ),
             ),
             DeclareLaunchArgument(
                 "camera_mount_x",

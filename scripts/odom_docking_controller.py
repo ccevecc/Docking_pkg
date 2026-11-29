@@ -61,6 +61,11 @@ class OdomDockingController(Node):
         self.algo = DockingAlgorithm(self.params)
         self.pose_filter = PoseFilter(
             pose_filter_window, pose_filter_min_samples)
+        # ego 位姿也做轻量滑动平均（窗口更小，减少延迟），压掉 yaw 的直通噪声。
+        self.ego_pose_filter = PoseFilter(
+            int(self.declare_parameter('ego_pose_filter_window', 5).value),
+            int(self.declare_parameter('ego_pose_filter_min_samples', 3).value),
+        )
 
         self.target = None
         self.target_twist = (0.0, 0.0)
@@ -111,11 +116,13 @@ class OdomDockingController(Node):
         )
 
     def on_ego(self, msg):
-        self.ego = (
+        raw = Pose2D(
             float(msg.pose.position.x),
             float(msg.pose.position.y),
             yaw_from_quaternion(msg.pose.orientation),
         )
+        filt = self.ego_pose_filter.update(raw)
+        self.ego = (filt.x, filt.y, filt.yaw)
 
     def on_ego_twist(self, msg):
         self.ego_yaw_rate = float(msg.twist.angular.z)
@@ -161,24 +168,36 @@ class OdomDockingController(Node):
         dock = self.algo.dock
         standoff = self.algo.standoff
         ax, ay = self.algo.axis
-        # 固定导轨：standoff -> dock（再沿轴线向目标中心延伸一点，便于观察）。
-        guide = [
-            (standoff.x, standoff.y),
-            (dock.x, dock.y),
-            (dock.x + 0.30 * ax, dock.y + 0.30 * ay),
-        ]
 
         path = Path()
         path.header.stamp = stamp.to_msg()
         path.header.frame_id = 'odom'
-        for x, y in guide:
-            pose = PoseStamped()
-            pose.header = path.header
-            pose.pose.position.x = x
-            pose.pose.position.y = y
-            pose.pose.orientation.z = math.sin(self.algo.dock.yaw / 2.0)
-            pose.pose.orientation.w = math.cos(self.algo.dock.yaw / 2.0)
-            path.poses.append(pose)
+        if self.algo.path:
+            # 拼接后的完整轨迹（样条 + 直线尾段），逐点带航向。
+            for pt in self.algo.path:
+                pose = PoseStamped()
+                pose.header = path.header
+                pose.pose.position.x = pt.x
+                pose.pose.position.y = pt.y
+                pose.pose.orientation.z = math.sin(pt.yaw / 2.0)
+                pose.pose.orientation.w = math.cos(pt.yaw / 2.0)
+                path.poses.append(pose)
+            guide = [(pt.x, pt.y) for pt in self.algo.path]
+        else:
+            # 纯追踪模式回退：固定导轨 standoff -> dock（沿轴线延伸一点便于观察）。
+            guide = [
+                (standoff.x, standoff.y),
+                (dock.x, dock.y),
+                (dock.x + 0.30 * ax, dock.y + 0.30 * ay),
+            ]
+            for x, y in guide:
+                pose = PoseStamped()
+                pose.header = path.header
+                pose.pose.position.x = x
+                pose.pose.position.y = y
+                pose.pose.orientation.z = math.sin(self.algo.dock.yaw / 2.0)
+                pose.pose.orientation.w = math.cos(self.algo.dock.yaw / 2.0)
+                path.poses.append(pose)
         self.path_pub.publish(path)
 
         markers = MarkerArray()

@@ -21,6 +21,11 @@ def generate_launch_description():
     target_x = LaunchConfiguration("target_x")
     target_y = LaunchConfiguration("target_y")
     target_yaw = LaunchConfiguration("target_yaw")
+    yaw_noise = LaunchConfiguration("yaw_noise")
+    noise_scale = LaunchConfiguration("noise_scale")
+    depth_noise_quad = LaunchConfiguration("depth_noise_quad")
+    noise_tau = LaunchConfiguration("noise_tau")
+    bias_tau = LaunchConfiguration("bias_tau")
     use_rviz = LaunchConfiguration("rviz")
 
     # 只模拟自车（/ego/pose、/ego/twist、odom->ego_base TF），不发布仿真目标。
@@ -60,6 +65,20 @@ def generate_launch_description():
                 "x": target_x,
                 "y": target_y,
                 "yaw": target_yaw,
+                "yaw_noise": yaw_noise,
+                "noise_scale": noise_scale,
+                "depth_noise_quad": depth_noise_quad,
+                "noise_tau": noise_tau,
+                "bias_tau": bias_tau,
+                # 相机安装偏置（随自车）+ 距离相关噪声模型常数（见 static_target_publisher.py）
+                "ego_pose_topic": "/ego/pose",
+                "camera_x": 0.35,
+                "camera_y": 0.0,
+                "camera_yaw": 0.0,
+                "depth_noise_base": 0.003,
+                "lateral_noise_base": 0.0005,
+                "lateral_noise_ang": 0.001,
+                "bias_scale": 0.5,
                 "pose_topic": "/hybrid_target/pose",
                 "twist_topic": "/hybrid_target/twist",
                 "marker_topic": "/hybrid_target/markers",
@@ -120,6 +139,22 @@ def generate_launch_description():
                 "control_period": 0.05,
                 "pose_filter_window": 10,
                 "pose_filter_min_samples": 3,
+                # 静止目标：关掉 LineEstimator（它拟合静止点云方向是退化的，
+                # 会把 dock 轴线带偏）。静止对接走 tag 航向 + SPLINE/ALIGN/INSERT。
+                "use_line_estimator": False,
+                # 轨迹拼接 + 滚动规划（100ms）
+                "path_mode": "quintic",
+                "planning_period": 0.10,
+                "planning_delay": 0.02,
+                "stitch_enabled": True,
+                "max_pose_jump": 0.08,
+                "max_yaw_jump": 0.15,
+                # 平滑
+                "ego_yaw_rate_filter_alpha": 0.25,
+                "output_omega_filter_alpha": 0.35,
+                "lookahead_filter_alpha": 0.40,
+                "ego_pose_filter_window": 5,
+                "ego_pose_filter_min_samples": 3,
             }
         ],
     )
@@ -149,6 +184,31 @@ def generate_launch_description():
                 "target_yaw",
                 default_value="0.0",
                 description="目标朝向（轴线方向），单位 rad",
+            ),
+            DeclareLaunchArgument(
+                "yaw_noise",
+                default_value="0.04",
+                description="目标朝向（航向）噪声 std（rad），模拟 ArUco",
+            ),
+            DeclareLaunchArgument(
+                "noise_scale",
+                default_value="1.0",
+                description="全局噪声倍率：0=无噪声，1=标称，2=加倍",
+            ),
+            DeclareLaunchArgument(
+                "depth_noise_quad",
+                default_value="0.002",
+                description="深度噪声二次项系数（std=base+quad*r^2），单位 m/m^2",
+            ),
+            DeclareLaunchArgument(
+                "noise_tau",
+                default_value="0.20",
+                description="快噪声相关时间（OU 过程），单位 s",
+            ),
+            DeclareLaunchArgument(
+                "bias_tau",
+                default_value="3.0",
+                description="慢偏置相关时间（低频漂移），单位 s",
             ),
             DeclareLaunchArgument(
                 "rviz",
