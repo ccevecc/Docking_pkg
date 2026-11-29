@@ -1,0 +1,447 @@
+<title>自动对接系统</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap">
+<style>
+  :root {
+    /* 单栏技术文档：琥珀=目标/主色，青=量测/自车；中性带一点暖灰，贴近车间与终端 */
+    --bg: #f6f5f1;
+    --surface: #ffffff;
+    --surface-2: #eeece5;
+    --fg: #1d211e;
+    --muted: #5e645d;
+    --line: #dcd9cf;
+    --accent: #b45309;
+    --accent-ink: #ffffff;
+    --accent-soft: #f3e2cf;
+    --cy: #0e7490;
+    --cy-soft: #dceff2;
+    --code-bg: #efece3;
+    --code-fg: #1d211e;
+    --ok: #15803d;
+    --warn: #b45309;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #141613;
+      --surface: #1b1e1a;
+      --surface-2: #23271f;
+      --fg: #e6e8e2;
+      --muted: #9aa196;
+      --line: #34382f;
+      --accent: #e08a3c;
+      --accent-ink: #1a1208;
+      --accent-soft: #2f2516;
+      --cy: #4db6c9;
+      --cy-soft: #16282c;
+      --code-bg: #1b1e1a;
+      --code-fg: #e6e8e2;
+      --ok: #4ade80;
+      --warn: #e08a3c;
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #141613;
+    --surface: #1b1e1a;
+    --surface-2: #23271f;
+    --fg: #e6e8e2;
+    --muted: #9aa196;
+    --line: #34382f;
+    --accent: #e08a3c;
+    --accent-ink: #1a1208;
+    --accent-soft: #2f2516;
+    --cy: #4db6c9;
+    --cy-soft: #16282c;
+    --code-bg: #1b1e1a;
+    --code-fg: #e6e8e2;
+    --ok: #4ade80;
+    --warn: #e08a3c;
+    color-scheme: dark;
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: Inter, -apple-system, "Segoe UI", sans-serif;
+    font-size: 15px;
+    line-height: 1.6;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+    padding-block: 32px 72px;
+  }
+  .wrap { max-width: 940px; margin: 0 auto; }
+
+  h1, h2, h3 { font-family: "Space Grotesk", Inter, sans-serif; font-weight: 600; }
+  h1 { font-size: 30px; line-height: 1.15; margin: 0; letter-spacing: -0.01em; }
+  h2 { font-size: 20px; margin: 0 0 14px; letter-spacing: -0.01em; }
+  h3 { font-size: 15px; margin: 0 0 8px; }
+  p { margin: 0 0 12px; }
+  a { color: var(--accent); }
+
+  .eyebrow {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin-bottom: 8px;
+  }
+  .lede { color: var(--muted); max-width: 62ch; }
+
+  .masthead { padding: 26px 0 30px; border-bottom: 1px solid var(--line); margin-bottom: 34px; }
+  .masthead .sub { color: var(--muted); margin-top: 10px; max-width: 70ch; }
+
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    gap: 10px;
+    margin: 22px 0 0;
+  }
+  .stat {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .stat .k {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 19px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--fg);
+  }
+  .stat .l { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+  section { margin-bottom: 38px; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 18px 20px;
+  }
+
+  /* 数据流图 */
+  .flow { display: flex; flex-direction: column; gap: 0; }
+  .node {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 10px 14px;
+  }
+  .node .exe { font-family: "JetBrains Mono", monospace; font-size: 13.5px; font-weight: 600; }
+  .node .role { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+  .node.is-target { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+  .node.is-ego { border-color: var(--cy); box-shadow: inset 3px 0 0 var(--cy); }
+  .node.is-plan { border-color: var(--fg); box-shadow: inset 3px 0 0 var(--accent); }
+  .conn {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 0 6px 22px;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 12.5px;
+    color: var(--cy);
+  }
+  .conn .arr { color: var(--muted); }
+  .conn .tag {
+    background: var(--cy-soft);
+    color: var(--cy);
+    border-radius: 5px;
+    padding: 1px 7px;
+    font-weight: 500;
+  }
+  .flow-note { font-size: 12.5px; color: var(--muted); padding-left: 22px; margin-top: 4px; }
+
+  /* 状态机 */
+  .phases {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 18px;
+  }
+  .phase {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 12.5px;
+    font-weight: 500;
+    border-radius: 999px;
+    padding: 5px 12px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    white-space: nowrap;
+  }
+  .phase.hot { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .phase.move { background: var(--cy-soft); border-color: var(--cy); color: var(--cy); }
+  .arrow { color: var(--muted); font-family: "JetBrains Mono", monospace; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-family: "JetBrains Mono", monospace; font-size: 11.5px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); font-weight: 500; }
+  td.topic, td.mono { font-family: "JetBrains Mono", monospace; font-size: 12.5px; }
+  td.topic { color: var(--cy); }
+  .table-scroll { overflow-x: auto; }
+
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 640px) { .two { grid-template-columns: 1fr; } }
+  .two .card { height: 100%; }
+
+  /* 代码块 */
+  .code {
+    background: var(--code-bg);
+    color: var(--code-fg);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 14px 16px;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 12.8px;
+    line-height: 1.7;
+    overflow-x: auto;
+    margin: 0 0 14px;
+  }
+  .code .c { color: var(--muted); }
+  .code .p { color: var(--accent); }
+  .code .t { color: var(--cy); }
+
+  .cmdblock { margin-bottom: 20px; }
+  .cmdblock h3 { font-family: "Space Grotesk", Inter, sans-serif; }
+
+  .kbd {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 12px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-bottom-width: 2px;
+    border-radius: 5px;
+    padding: 1px 6px;
+  }
+
+  .note {
+    border-left: 3px solid var(--accent);
+    background: var(--accent-soft);
+    border-radius: 0 8px 8px 0;
+    padding: 10px 14px;
+    font-size: 13.5px;
+    color: var(--fg);
+    margin: 6px 0 0;
+  }
+  .note.cy { border-left-color: var(--cy); background: var(--cy-soft); }
+
+  ul { margin: 0 0 12px; padding-left: 20px; }
+  li { margin-bottom: 4px; }
+  .muted { color: var(--muted); }
+  .small { font-size: 12.5px; }
+</style>
+
+<div class="wrap">
+
+  <header class="masthead">
+    <div class="eyebrow">Docking_pkg · ROS2 Humble</div>
+    <h1>自动对接系统</h1>
+    <p class="sub">ArUco 二维码定位 + 差速底盘控制，完成对静止/匀速直线运动目标的自主对接。此页说明代码结构、对接状态机、话题与运行命令。</p>
+    <div class="stats">
+      <div class="stat"><div class="k">0.52 m</div><div class="l">对接中心距（车长均 0.52 m）</div></div>
+      <div class="stat"><div class="k">0.05 s</div><div class="l">控制周期（20 Hz）</div></div>
+      <div class="stat"><div class="k">0.254 / 0.60 m</div><div class="l">轮半径 / 轮距</div></div>
+      <div class="stat"><div class="k">8 rad/s</div><div class="l">单轮角速度上限</div></div>
+    </div>
+  </header>
+
+  <section>
+    <h2>代码逻辑 · 数据流</h2>
+    <p class="lede">两条感知链路汇到同一个控制器：实车走「相机 → ArUco → 桥接」，仿真直接把合成目标发到桥接输出的话题，跳过相机。</p>
+
+    <div class="two">
+      <div class="card">
+        <h3>实车链路（真实二维码 + 仿真自车）</h3>
+        <div class="flow">
+          <div class="node is-target">
+            <div class="exe">usb_cam + aruco_det</div>
+            <div class="role">USB 相机 + ArUco 检测（标签相对相机位姿）</div>
+          </div>
+          <div class="conn"><span class="arr">↓</span><span class="tag">/aruco/pose</span><span class="muted">PoseStamped</span></div>
+          <div class="node">
+            <div class="exe">aruco_to_docking_adapter.py</div>
+            <div class="role">光学轴 → camera_link 轴换算</div>
+          </div>
+          <div class="conn"><span class="arr">↓</span><span class="tag">/qr/tag_measurement</span><span class="muted">PointStamped</span><span class="tag">/qr/tag_yaw_camera</span><span class="muted">Float64</span></div>
+          <div class="node is-target">
+            <div class="exe">hybrid_target_bridge.py</div>
+            <div class="role">目标锁定到 odom：static=距离相关置信度卡尔曼 / moving=速度跟踪+短时外推</div>
+          </div>
+          <div class="conn"><span class="arr">↓</span><span class="tag">/hybrid_target/pose · twist · markers</span></div>
+          <div class="node is-plan">
+            <div class="exe">odom_docking_controller.py</div>
+            <div class="role">状态机 + 五次样条 + 差速控制</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>仿真链路（无相机，纯算法）</h3>
+        <div class="flow">
+          <div class="node">
+            <div class="exe">moving_target_publisher.py</div>
+            <div class="role">匀速直线目标 + 真实 ArUco 噪声</div>
+          </div>
+          <div class="node" style="margin-top:6px">
+            <div class="exe">static_target_publisher.py</div>
+            <div class="role">静止目标 + 真实 ArUco 噪声</div>
+          </div>
+          <div class="conn"><span class="arr">↓</span><span class="tag">/hybrid_target/pose · twist · markers</span></div>
+          <div class="node is-plan">
+            <div class="exe">odom_docking_controller.py</div>
+            <div class="role">与实车共用同一控制器，无改动</div>
+          </div>
+          <div class="flow-note">噪声模型：距离相关（深度≈base+quad·r²）、各向异性（深度≫横向）、时间相关（OU + 慢偏置），相机随自车。</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:14px">
+      <h3>自车闭环（两条链路共用）</h3>
+      <div class="flow">
+        <div class="node is-ego">
+          <div class="exe">demo_sim_node</div>
+          <div class="role">差速积分模拟自车，发布 /ego/pose · /ego/twist · /ego/yaw 与 odom→ego_base TF</div>
+        </div>
+        <div class="conn"><span class="arr">↑</span><span class="tag">/wheel_cmd</span><span class="muted">Float64MultiArray [左,右] rad/s</span><span class="arr">↓</span><span class="tag">/ego/pose · /ego/twist</span></div>
+        <div class="node is-plan">
+          <div class="exe">odom_docking_controller.py</div>
+          <div class="role">订阅 /ego/pose · /ego/twist，输出左右轮速</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="note" style="margin-top:14px">实车链路是「真实相机 + 仿真自车」的混合闭环：自车由 <span class="kbd">demo_sim_node</span> 积分 <span class="kbd">/wheel_cmd</span> 得到。注意相机是实物、自车是仿真——若仿真自车运动而物理相机不动，odom 锚定会漂移（目标航向跟着自车旋转、卡在 BACK_UP）。要用可动自车看对接，请走一致闭环仿真（<span class="kbd">docking_sim_only.launch.py</span>，仿真相机跟随自车）。</div>
+  </section>
+
+  <section>
+    <h2>对接逻辑 · 状态机</h2>
+    <p class="lede">核心几何：<span class="kbd">dock = 目标中心 − 0.52 m × 轴线方向</span>。静止目标走样条接近，移动目标额外用 LineEstimator 锁线匀速跟随。</p>
+
+    <div class="phases">
+      <span class="phase">WAITING</span><span class="arrow">→</span>
+      <span class="phase hot">SPLINE</span><span class="arrow">→</span>
+      <span class="phase">ALIGN</span><span class="arrow">→</span>
+      <span class="phase hot">INSERT</span><span class="arrow">→</span>
+      <span class="phase hot">DOCKED</span>
+    </div>
+    <div class="phases" style="margin-bottom:18px">
+      <span class="phase move">LINE_TRACK</span>
+      <span class="arrow">↕</span>
+      <span class="phase hot">SPLINE</span>
+      <span class="arrow">←</span>
+      <span class="phase">BACK_UP</span>
+    </div>
+
+    <div class="table-scroll card">
+      <table>
+        <thead><tr><th>阶段</th><th>触发条件</th><th>动作</th></tr></thead>
+        <tbody>
+          <tr><td class="mono">WAITING</td><td>尚无有效目标</td><td>原地等待</td></tr>
+          <tr><td class="mono">SPLINE</td><td>目标有效，需接近</td><td>五次 Hermite 样条追踪（位置/航向/曲率连续）</td></tr>
+          <tr><td class="mono">BACK_UP</td><td>离 dock 太近且横向偏差过大，或样条曲率超限</td><td>倒车拉开到 ~2.8 m，再重新接近</td></tr>
+          <tr><td class="mono">ALIGN</td><td>已靠近（&lt;1 m）</td><td>滚转对齐为主，难情况原地回正</td></tr>
+          <tr><td class="mono move" style="color:var(--cy)">LINE_TRACK</td><td>LineEstimator 判定目标走直线</td><td>锁线，速度 = 目标速度 + 0.02 m/s 追赶</td></tr>
+          <tr><td class="mono">INSERT</td><td>对齐完成（&lt;0.55 m，此时锁定 dock）</td><td>直线插入，ω=0，速度比例收敛</td></tr>
+          <tr><td class="mono">DOCKED</td><td>距离/横向/航向均达标并保持</td><td>维持对接位姿；移动目标保持速度匹配</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card" style="margin-top:14px">
+      <h3>静止目标的稳定航向估计</h3>
+      <p class="small muted" style="margin-bottom:0">静止目标的 ArUco 航向带 OU 噪声（std 0.04 rad，超过 ALIGN 的 0.02 rad 容差），直接用瞬时航向会让轴线抖动、卡在 BACK_UP。控制器对航向做慢速一阶低通 <span class="kbd">_heading_est</span>（静止 α=0.05、移动 α=0.50），位置仍实时跟踪目标，只把轴线方向平滑收敛。</p>
+    </div>
+
+    <div class="card" style="margin-top:14px">
+      <h3>LineEstimator（移动目标）</h3>
+      <p class="small muted" style="margin-bottom:6px">对目标位置做滑动窗 TLS 直线拟合（mod-π 线空间），方向收敛后锁线。目标速度来源做「运动方向 vs 标签航向」速度自适应融合，再经标量 Kalman 平滑。输出 <span class="kbd">line_active / line_converged / locked</span> 三个标志。</p>
+      <p class="small muted" style="margin-bottom:0">静止目标需关闭 LineEstimator：静止点云直线拟合方向是退化的，会把轴线带偏。</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>话题</h2>
+    <div class="two">
+      <div class="card">
+        <h3>控制器输入</h3>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>话题</th><th>类型</th><th>含义</th></tr></thead>
+            <tbody>
+              <tr><td class="topic">/hybrid_target/pose</td><td class="mono">PoseStamped</td><td>目标位姿（odom）</td></tr>
+              <tr><td class="topic">/hybrid_target/twist</td><td class="mono">TwistStamped</td><td>目标速度</td></tr>
+              <tr><td class="topic">/ego/pose</td><td class="mono">PoseStamped</td><td>自车位姿</td></tr>
+              <tr><td class="topic">/ego/twist</td><td class="mono">TwistStamped</td><td>自车速度</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <h3>控制器输出</h3>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>话题</th><th>类型</th><th>含义</th></tr></thead>
+            <tbody>
+              <tr><td class="topic">/wheel_cmd</td><td class="mono">Float64MultiArray</td><td>左右轮角速度 [rad/s]</td></tr>
+              <tr><td class="topic">/cmd_vel</td><td class="mono">Twist</td><td>差速线/角速度</td></tr>
+              <tr><td class="topic">/planning/path</td><td class="mono">nav_msgs/Path</td><td>当前局部路径</td></tr>
+              <tr><td class="topic">/planning/markers</td><td class="mono">MarkerArray</td><td>RViz 可视化</td></tr>
+              <tr><td class="topic">/docking/status</td><td class="mono">String</td><td>阶段 + 误差日志</td></tr>
+              <tr><td class="topic">/position_only/docked</td><td class="mono">Bool</td><td>对接完成标志</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    <div class="note" style="margin-top:14px">
+      实车链路中间话题：<span class="kbd">/aruco/pose</span>（检测原始位姿）→ <span class="kbd">/qr/tag_measurement</span> + <span class="kbd">/qr/tag_yaw_camera</span>（适配后）→ <span class="kbd">/hybrid_target/*</span>（桥接后，与仿真同源）。
+    </div>
+  </section>
+
+  <section>
+    <h2>运行命令</h2>
+
+    <div class="cmdblock">
+      <h3>编译</h3>
+      <div class="code"><span class="c"># 首次或改过 C++ / CMakeLists 后</span>
+<span class="p">cd</span> /home/eve/Dock_ws
+<span class="p">colcon build --symlink-install --packages-select</span> Docking_pkg
+<span class="p">source</span> install/setup.bash</div>
+    </div>
+
+    <div class="cmdblock">
+      <h3>实车测试（真实二维码 + 仿真自车，混合闭环）</h3>
+      <div class="code"><span class="p">ros2 launch</span> Docking_pkg docking_aruco_rviz.launch.py \
+  <span class="t">video_device</span>:=/dev/video0 <span class="t">primary_id</span>:=0 <span class="t">marker_length</span>:=0.08</div>
+      <p class="small muted">真实相机 + ArUco 目标，自车由 <span class="kbd">/wheel_cmd</span> 积分仿真。目标运动模型用 <span class="kbd">target_motion_model:=static</span>（默认，静止目标）或 <span class="kbd">moving</span>（移动目标）。</p>
+      <div class="code"><span class="c"># 一键启动：终端日志 + 二维码感知输出同时落盘（工作区根目录脚本）</span>
+<span class="p">./run_aruco_docking.sh</span></div>
+    </div>
+
+    <div class="cmdblock">
+      <h3>仿真 · 静止目标（带真实 ArUco 噪声）</h3>
+      <div class="code"><span class="p">ros2 launch</span> Docking_pkg docking_sim_only.launch.py \
+  <span class="t">target_x</span>:=1.37 <span class="t">target_y</span>:=-0.11 <span class="t">target_yaw</span>:=-0.17 <span class="t">rviz</span>:=true</div>
+      <p class="small muted">可用 <span class="kbd">target_x/y/yaw</span> 设定目标位姿（如用真实测出的位姿回放一致闭环）；<span class="kbd">noise_scale:=0</span> 关噪声。</p>
+    </div>
+
+    <div class="cmdblock">
+      <h3>仿真 · 移动直线目标（带真实 ArUco 噪声）</h3>
+      <div class="code"><span class="p">ros2 launch</span> Docking_pkg docking_moving_target.launch.py \
+  <span class="t">target_speed</span>:=0.15 <span class="t">rviz</span>:=true</div>
+      <p class="small muted">可加 <span class="kbd">ego_y:=0.5</span>、<span class="kbd">ego_yaw:=0.5</span> 调初始横向/航向偏差；<span class="kbd">noise_scale:=0</span> 关噪声、<span class="kbd">noise_scale:=2</span> 加倍。</p>
+    </div>
+
+    <div class="cmdblock">
+      <h3>查看状态</h3>
+      <div class="code"><span class="p">ros2 topic echo</span> <span class="t">/docking/status</span>
+<span class="p">ros2 topic echo</span> <span class="t">/wheel_cmd</span></div>
+    </div>
+  </section>
+
+</div>

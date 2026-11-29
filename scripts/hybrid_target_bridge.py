@@ -33,14 +33,14 @@ def yaw_from_quaternion(q):
 
 def measured_heading_to_world(
     target_yaw_camera,
-    anchor_ego_yaw,
+    ego_yaw,
     camera_yaw,
     tag_yaw,
 ):
-    """把 camera_link 中的目标前向航向转换到锚定时的 odom。"""
+    """把 camera_link 中的目标前向航向转换到 odom（用实时 ego 航向）。"""
 
     return wrap_angle(
-        anchor_ego_yaw + camera_yaw + target_yaw_camera - tag_yaw)
+        ego_yaw + camera_yaw + target_yaw_camera - tag_yaw)
 
 
 def measured_tag_to_world(
@@ -121,6 +121,94 @@ def target_world_to_tag_camera(
     camera_dx = tag_ego_x - camera_x
     camera_dy = tag_ego_y - camera_y
     return rotate(camera_dx, camera_dy, -camera_yaw)
+
+
+def camera_noise_to_odom(depth_std, lateral_std, cam_yaw):
+    """把相机帧对角噪声协方差旋转到 odom 帧，返回 (rxx, rxy, ryy)。
+
+    camera_link 帧里深度（光轴 x）与横向（y）噪声相互独立：
+    R_cam = diag(depth_std^2, lateral_std^2)；转到 odom 即
+    R_odom = Rot(cam_yaw) · R_cam · Rot(cam_yaw)^T。
+    """
+
+    c = math.cos(cam_yaw)
+    s = math.sin(cam_yaw)
+    sd2 = depth_std * depth_std
+    sl2 = lateral_std * lateral_std
+    rxx = sd2 * c * c + sl2 * s * s
+    ryy = sd2 * s * s + sl2 * c * c
+    rxy = (sd2 - sl2) * c * s
+    return rxx, rxy, ryy
+
+
+class StaticTargetKalman:
+    """静止目标的 2-D 位置卡尔曼（过程模型 Q=0）。
+
+    量测噪声随距离变化：远处 R 大（置信度低、几乎不拉动估计），
+    近处 R 小（置信度高、主导估计）。后验协方差 P 即置信度的倒数。
+    """
+
+    def __init__(self):
+        self.init = False
+        self.x = 0.0
+        self.y = 0.0
+        self.pxx = 0.0
+        self.pxy = 0.0
+        self.pyy = 0.0
+
+    def update(self, zx, zy, rxx, rxy, ryy):
+        """用一次量测 (zx, zy) 及其噪声协方差 R（对称 2x2）更新估计。"""
+        if not self.init:
+            self.x = zx
+            self.y = zy
+            self.pxx = rxx
+            self.pxy = rxy
+            self.pyy = ryy
+            self.init = True
+            return
+
+        sxx = self.pxx + rxx
+        sxy = self.pxy + rxy
+        syy = self.pyy + ryy
+        det = sxx * syy - sxy * sxy
+        if det <= 1e-18:
+            # 协方差奇异：退化为逐轴独立更新，避免除零。
+            kx = self.pxx / max(sxx, 1e-18)
+            ky = self.pyy / max(syy, 1e-18)
+            self.x += kx * (zx - self.x)
+            self.y += ky * (zy - self.y)
+            self.pxx = max((1.0 - kx) * self.pxx, 1e-18)
+            self.pyy = max((1.0 - ky) * self.pyy, 1e-18)
+            self.pxy = 0.0
+            return
+
+        # K = P · S^-1
+        k00 = (self.pxx * syy - self.pxy * sxy) / det
+        k01 = (self.pxy * sxx - self.pxx * sxy) / det
+        k10 = (self.pxy * syy - self.pyy * sxy) / det
+        k11 = (self.pyy * sxx - self.pxy * sxy) / det
+
+        yx = zx - self.x
+        yy = zy - self.y
+        self.x += k00 * yx + k01 * yy
+        self.y += k10 * yx + k11 * yy
+
+        # P = (I - K) P，对称化后写回。
+        pxx = (1.0 - k00) * self.pxx - k01 * self.pxy
+        pxy = (1.0 - k00) * self.pxy - k01 * self.pyy
+        pyx = -k10 * self.pxx + (1.0 - k11) * self.pxy
+        pyy = -k10 * self.pxy + (1.0 - k11) * self.pyy
+        self.pxx = max(pxx, 1e-18)
+        self.pxy = 0.5 * (pxy + pyx)
+        self.pyy = max(pyy, 1e-18)
+
+    @property
+    def confidence(self):
+        """置信度 = 1/trace(P)，越小越稳。"""
+        return 1.0 / max(self.pxx + self.pyy, 1e-18)
+
+    def reset(self):
+        self.__init__()
 
 
 class HybridTargetBridge(Node):
@@ -207,9 +295,20 @@ class HybridTargetBridge(Node):
             self.declare_parameter(
                 "heading_jump_tolerance", 0.70).value
         )
-        self.freeze_duration = float(
-            self.declare_parameter("freeze_duration", 3.0).value
-        )
+        # 距离相关量测噪声模型（与仿真 publisher 同款，建模真实 ArUco 感知噪声）。
+        self.depth_noise_base = float(
+            self.declare_parameter("depth_noise_base", 0.003).value)
+        self.depth_noise_quad = float(
+            self.declare_parameter("depth_noise_quad", 0.002).value)
+        self.lateral_noise_base = float(
+            self.declare_parameter("lateral_noise_base", 0.0005).value)
+        self.lateral_noise_ang = float(
+            self.declare_parameter("lateral_noise_ang", 0.001).value)
+        self.noise_scale = float(
+            self.declare_parameter("noise_scale", 1.0).value)
+        # 目标运动模型：static=置信度卡尔曼（v=0、无外推）；moving=实时跟踪。
+        self.target_motion_model = str(
+            self.declare_parameter("target_motion_model", "static").value)
         self.min_anchor_measurements = int(
             self.declare_parameter("min_anchor_measurements", 3).value
         )
@@ -273,8 +372,30 @@ class HybridTargetBridge(Node):
         ):
             raise ValueError(
                 "heading_jump_tolerance must be finite and positive")
-        if not math.isfinite(self.freeze_duration) or self.freeze_duration < 0.0:
-            raise ValueError("freeze_duration must be finite and nonnegative")
+        if (
+            not math.isfinite(self.depth_noise_base)
+            or self.depth_noise_base < 0.0
+        ):
+            raise ValueError("depth_noise_base must be finite and nonnegative")
+        if (
+            not math.isfinite(self.depth_noise_quad)
+            or self.depth_noise_quad < 0.0
+        ):
+            raise ValueError("depth_noise_quad must be finite and nonnegative")
+        if (
+            not math.isfinite(self.lateral_noise_base)
+            or self.lateral_noise_base < 0.0
+        ):
+            raise ValueError("lateral_noise_base must be finite and nonnegative")
+        if (
+            not math.isfinite(self.lateral_noise_ang)
+            or self.lateral_noise_ang < 0.0
+        ):
+            raise ValueError("lateral_noise_ang must be finite and nonnegative")
+        if not math.isfinite(self.noise_scale) or self.noise_scale < 0.0:
+            raise ValueError("noise_scale must be finite and nonnegative")
+        if self.target_motion_model not in ("static", "moving"):
+            raise ValueError("target_motion_model must be 'static' or 'moving'")
         if self.min_anchor_measurements < 1:
             raise ValueError("min_anchor_measurements must be positive")
         if (
@@ -310,7 +431,6 @@ class HybridTargetBridge(Node):
         self.measurement_yaw_camera = None
         self.ego_pose = None
         self.anchored = False
-        self.anchor_ego_pose = None
         self.target_world = [0.0, 0.0]
         self.target_velocity_world = [0.0, 0.0]
         self.last_measurement_time = None
@@ -324,11 +444,7 @@ class HybridTargetBridge(Node):
         self.velocity_heading_candidate_count = 0
         self.last_tag_world = None
         self.measurement_count = 0
-        self.frozen = False
-        self.freeze_deadline = None
-        self._settle_count = 0
-        self._settle_sum_x = 0.0
-        self._settle_sum_y = 0.0
+        self.static_kalman = StaticTargetKalman()
         self.last_publish_time = self.get_clock().now()
 
         self.publisher = self.create_publisher(
@@ -353,14 +469,14 @@ class HybridTargetBridge(Node):
             "混合闭环桥接已启动：第一条有效二维码将目标锁定到 odom，"
             "随后根据虚拟自车运动生成新的相对观测。"
         )
-        if self.freeze_duration > 0.0:
+        if self.target_motion_model == "static":
             self.get_logger().info(
-                f"目标位姿将在锚定后 {self.freeze_duration:.1f}s 内取平均，"
-                "之后整体冻结（位置、朝向、红块、对接轴线、对接点都不再变）。"
+                "目标运动模型=static：位置由距离相关置信度卡尔曼实时估计"
+                "（越近权重越大，无硬冻结）；速度恒为 0，不做外推。"
             )
         else:
             self.get_logger().info(
-                "freeze_duration=0：目标位姿持续实时更新（适用于移动目标）。"
+                "目标运动模型=moving：位置实时跟踪 + 速度估计与短时外推。"
             )
         self.get_logger().info(
             f"目标二维码安装：rear_face={self.tag_on_rear_face}, "
@@ -380,7 +496,6 @@ class HybridTargetBridge(Node):
         if not msg.data:
             return
         self.anchored = False
-        self.anchor_ego_pose = None
         self.measurement = None
         self.measurement_yaw_camera = None
         self.last_measurement_time = None
@@ -394,11 +509,7 @@ class HybridTargetBridge(Node):
         self.velocity_heading_candidate_count = 0
         self.last_tag_world = None
         self.measurement_count = 0
-        self.frozen = False
-        self.freeze_deadline = None
-        self._settle_count = 0
-        self._settle_sum_x = 0.0
-        self._settle_sum_y = 0.0
+        self.static_kalman.reset()
         self.target_world_yaw = float(
             self.get_parameter("target_world_yaw").value)
         self.target_velocity_world = [0.0, 0.0]
@@ -447,19 +558,6 @@ class HybridTargetBridge(Node):
             if yaw_age > self.heading_timeout:
                 return
 
-        self.anchor_ego_pose = self.ego_pose
-        # 建立"采集 -> 平均 -> 冻结"窗口：先于首次更新建立，使首帧也计入平均。
-        self.frozen = False
-        self._settle_count = 0
-        self._settle_sum_x = 0.0
-        self._settle_sum_y = 0.0
-        if self.freeze_duration > 0.0:
-            self.freeze_deadline = (
-                self.get_clock().now()
-                + rclpy.duration.Duration(seconds=self.freeze_duration)
-            )
-        else:
-            self.freeze_deadline = None
         self.update_target_heading_from_measurement()
         self.update_target_from_measurement()
         self.anchored = True
@@ -474,11 +572,9 @@ class HybridTargetBridge(Node):
         if (
             not self.use_measured_target_heading
             or self.measurement_yaw_camera is None
-            or self.anchor_ego_pose is None
+            or self.ego_pose is None
             or self.last_yaw_time is None
         ):
-            return
-        if self.frozen:
             return
         if (
             self.prefer_velocity_heading
@@ -493,10 +589,10 @@ class HybridTargetBridge(Node):
         if age > self.heading_timeout:
             return
 
-        _, _, anchor_ego_yaw = self.anchor_ego_pose
+        _, _, ego_yaw = self.ego_pose
         candidate = measured_heading_to_world(
             self.measurement_yaw_camera,
-            anchor_ego_yaw,
+            ego_yaw,
             self.camera_yaw,
             self.tag_yaw,
         )
@@ -542,15 +638,18 @@ class HybridTargetBridge(Node):
         self.heading_jump_count = 0
 
     def update_target_from_measurement(self):
-        """Update the odom target from a fixed-camera QR observation."""
+        """用一次 ArUco 观测更新 odom 中的目标位姿。
 
-        if self.frozen:
-            return
-        if self.measurement is None or self.anchor_ego_pose is None:
+        static：距离相关置信度卡尔曼（越近权重越大，永不硬冻结）；
+        moving：实时位置滤波 + 速度估计（短时外推）。
+        相机装在真实自车上，量测一律用实时 ego 位姿转换到 odom。
+        """
+
+        if self.measurement is None or self.ego_pose is None:
             return
         if self.use_measured_target_heading:
             self.update_target_heading_from_measurement()
-        ego_x, ego_y, ego_yaw = self.anchor_ego_pose
+        ego_x, ego_y, ego_yaw = self.ego_pose
         tag_world_x, tag_world_y = measured_tag_to_world(
             self.measurement,
             ego_x,
@@ -573,11 +672,13 @@ class HybridTargetBridge(Node):
             self.tag_yaw,
             self.target_world_yaw,
         )
-        # 冻结窗口内累积位置平均，3 秒后一次性锁死目标位姿。
-        if self.freeze_deadline is not None:
-            self._settle_sum_x += target_x
-            self._settle_sum_y += target_y
-            self._settle_count += 1
+
+        if self.target_motion_model == "static":
+            self._update_static_kalman(target_x, target_y, ego_yaw)
+            self.last_tag_world = [tag_world_x, tag_world_y]
+            return
+
+        # moving：沿用实时位置滤波 + 速度估计。
         now_seconds = self.get_clock().now().nanoseconds * 1e-9
         if self.last_tag_world is not None and self.last_measurement_time is not None:
             tag_dt = now_seconds - self.last_measurement_time
@@ -627,6 +728,29 @@ class HybridTargetBridge(Node):
                 )
         self.last_measurement_time = now_seconds
 
+    def _update_static_kalman(self, target_x, target_y, ego_yaw):
+        """静止目标：距离相关各向异性量测噪声做 2x2 卡尔曼更新。
+
+        相机帧量测噪声为对角 diag(sigma_depth^2, sigma_lateral^2)，随距离
+        增大而增大；旋转到 odom 后交给 StaticTargetKalman。越近 R 越小，
+        置信度越高、权重越大，实现"越靠近越相信近处观测"。
+        """
+
+        p = self.measurement
+        r = max(1e-3, abs(p[0]))
+        depth_std = self.noise_scale * (
+            self.depth_noise_base + self.depth_noise_quad * r * r)
+        lateral_std = self.noise_scale * (
+            self.lateral_noise_base + self.lateral_noise_ang * r)
+        cam_yaw = ego_yaw + self.camera_yaw
+        rxx, rxy, ryy = camera_noise_to_odom(depth_std, lateral_std, cam_yaw)
+        self.static_kalman.update(target_x, target_y, rxx, rxy, ryy)
+        self.target_world[0] = self.static_kalman.x
+        self.target_world[1] = self.static_kalman.y
+        self.target_velocity_world[0] = 0.0
+        self.target_velocity_world[1] = 0.0
+        self.last_measurement_time = self.get_clock().now().nanoseconds * 1e-9
+
     def update_heading_from_velocity(self, raw_vx, raw_vy):
         """仅在二维码平移速度连续可信时使用运动方向。"""
 
@@ -667,37 +791,11 @@ class HybridTargetBridge(Node):
         )
         self.target_world_yaw = self.velocity_heading_world
 
-    def maybe_freeze(self, now):
-        """到达冻结窗口后，用窗口内平均位置锁死目标位姿，后续不再更新。"""
-
-        if self.frozen or not self.anchored or self.freeze_deadline is None:
-            return
-        if now < self.freeze_deadline:
-            return
-        if self._settle_count >= self.min_anchor_measurements:
-            self.target_world[0] = self._settle_sum_x / self._settle_count
-            self.target_world[1] = self._settle_sum_y / self._settle_count
-        self.target_velocity_world = [0.0, 0.0]
-        self.frozen = True
-        self.get_logger().info(
-            f"目标位姿已冻结（{self.freeze_duration:.1f}s 平均，"
-            f"样本 {self._settle_count}）："
-            f"x={self.target_world[0]:.3f}, y={self.target_world[1]:.3f}, "
-            f"yaw={self.target_world_yaw:.3f}"
-        )
-
     def on_timer(self):
         now = self.get_clock().now()
         dt = (now - self.last_publish_time).nanoseconds / 1e9
         self.last_publish_time = now
-        self.maybe_freeze(now)
         if not self.anchored or self.ego_pose is None:
-            self.publish_target_clear(now)
-            return
-
-        if not self.frozen and self.freeze_deadline is not None:
-            # 采集期内不发布目标位姿/红块：冻结后一次性给出，
-            # 避免自车追一个还在收敛（平均）的目标而左右摆。
             self.publish_target_clear(now)
             return
 
@@ -712,7 +810,7 @@ class HybridTargetBridge(Node):
         observed_target = list(self.target_world)
         if (
             self.live_target_update
-            and not self.frozen
+            and self.target_motion_model == "moving"
             and self.last_measurement_time is not None
             and self.prediction_timeout > 0.0
         ):

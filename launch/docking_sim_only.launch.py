@@ -105,14 +105,15 @@ def generate_launch_description():
                 # ALIGN（rolling 为主，难情况原地回正）
                 "align_roll_speed": 0.15,
                 "align_lookahead": 0.12,
-                "align_insert_distance": 0.55,
+                "insert_distance": 0.55,
+                "backup_min_distance": 0.55,
                 "align_heading_tolerance": 0.02,
                 "align_yaw_rate_tolerance": 0.04,
                 "align_rolling_hold_cycles": 4,
                 "align_handoff_drift_tolerance": 0.008,
                 "align_inplace_heading_threshold": 0.50,
                 # INSERT（固定直线，omega=0）
-                "insert_speed": 0.06,
+                "insert_speed_diff": 0.06,
                 "insert_stop_margin": 0.01,
                 "insert_speed_gain": 1.2,
                 "insert_abort_lateral": 0.03,

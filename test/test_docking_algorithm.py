@@ -339,7 +339,8 @@ def test_moving_straight_target_docks_and_holds():
     """匀速直线移动目标：自车应追上、贴线、在目标后方保持队形。"""
     v_t = 0.15
     theta = 0.0
-    params = ALGO.DockingParams(path_mode='quintic')
+    params = ALGO.DockingParams(
+        path_mode='quintic', insert_speed_diff=0.02, insert_distance=0.20)
     algo, result, phases, ego, target, v = _run_moving(
         ALGO.Pose2D(0.0, 0.3, 0.0), ALGO.Pose2D(2.5, 0.0, 0.0),
         v_t, theta, params=params,
@@ -372,6 +373,70 @@ def test_static_target_still_freezes_and_does_not_use_line():
     assert algo._line_est.locked is False
 
 
+def test_static_docking_with_realistic_ou_yaw_noise_docks():
+    """回归：静止目标航向带 OU 相关噪声（~0.04 rad）不应让 ALIGN 打转死循环。
+
+    真实 ArUco 航向噪声是时间相关的（快 OU tau=0.2s + 慢偏置 tau=3s），
+    10 样本滑动平均压不掉它；修复前 dock.yaw 抖动、heading 卡在 ~0.07 进不了
+    INSERT，触发 BACK_UP 死循环。修复后航向“可信直线”低通收敛，正常 DOCKED。
+    """
+
+    class OU:
+        def __init__(self, rng, tau):
+            self.rng = rng
+            self.tau = max(1e-3, tau)
+            self.state = 0.0
+            self._init = False
+
+        def step(self, dt, std):
+            std = max(0.0, std)
+            if not self._init:
+                self.state = self.rng.gauss(0.0, std)
+                self._init = True
+                return self.state
+            rho = math.exp(-dt / self.tau)
+            innov = std * math.sqrt(max(0.0, 1.0 - rho * rho))
+            self.state = rho * self.state + self.rng.gauss(0.0, innov)
+            return self.state
+
+    params = ALGO.DockingParams(path_mode='quintic', use_line_estimator=False)
+    algo = ALGO.DockingAlgorithm(params)
+    filt = ALGO.PoseFilter(window_size=10, min_samples=3)
+    rng = random.Random(1)
+    ou_yaw = OU(rng, 0.20)
+    bias_yaw = OU(rng, 3.0)
+    ego = ALGO.Pose2D(0.0, 0.0, 0.0)
+    target = ALGO.Pose2D(4.0, 0.0, 0.0)
+    v = 0.0
+    omega = 0.0
+    result = None
+    phases = []
+    dt = 0.05
+    for _ in range(int(120.0 / dt) + 1):
+        yaw_noise = ou_yaw.step(dt, 0.04) + bias_yaw.step(dt, 0.5 * 0.04)
+        tgt = ALGO.Pose2D(
+            target.x + rng.gauss(0.0, 0.003),
+            target.y + rng.gauss(0.0, 0.003),
+            target.yaw + yaw_noise,
+        )
+        tgt = filt.update(tgt)
+        result = algo.update(ego, tgt, (0.0, 0.0), omega, dt)
+        if not phases or phases[-1] != result.phase:
+            phases.append(result.phase)
+        v += ALGO.clamp(result.linear - v,
+                        -params.max_decel * dt, params.max_accel * dt)
+        omega += ALGO.clamp(result.angular - omega,
+                            -params.max_angular_accel * dt,
+                            params.max_angular_accel * dt)
+        ego.x += v * math.cos(ego.yaw) * dt
+        ego.y += v * math.sin(ego.yaw) * dt
+        ego.yaw = ALGO.wrap_angle(ego.yaw + omega * dt)
+        if result.phase == ALGO.DOCKED:
+            break
+    assert result.phase == ALGO.DOCKED
+    assert ALGO.INSERT in phases
+
+
 def test_moving_target_with_heading_offset_recovers_from_backup():
     """移动直线目标 + 初始横向/航向偏差：应从 BACK_UP 恢复并完成对接（回归）。
 
@@ -380,7 +445,8 @@ def test_moving_target_with_heading_offset_recovers_from_backup():
     """
     v_t = 0.15
     theta = 0.0
-    params = ALGO.DockingParams(path_mode='quintic')
+    params = ALGO.DockingParams(
+        path_mode='quintic', insert_speed_diff=0.02, insert_distance=0.20)
     algo, result, phases, ego, target, v = _run_moving(
         ALGO.Pose2D(0.0, 0.3, 0.3), ALGO.Pose2D(2.5, 0.0, 0.0),
         v_t, theta, params=params,

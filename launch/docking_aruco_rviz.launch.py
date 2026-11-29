@@ -34,7 +34,7 @@ def generate_launch_description():
     mounting_yaw_offset = LaunchConfiguration("mounting_yaw_offset")
     prefer_velocity_heading = LaunchConfiguration("prefer_velocity_heading")
     live_target_update = LaunchConfiguration("live_target_update")
-    freeze_duration = LaunchConfiguration("freeze_duration")
+    target_motion_model = LaunchConfiguration("target_motion_model")
     camera_mount_x = LaunchConfiguration("camera_mount_x")
     camera_mount_y = LaunchConfiguration("camera_mount_y")
     camera_mount_z = LaunchConfiguration("camera_mount_z")
@@ -99,7 +99,12 @@ def generate_launch_description():
                 "heading_wait_timeout": 0.25,
                 "heading_jump_tolerance": 0.70,
                 "min_anchor_measurements": 3,
-                "freeze_duration": freeze_duration,
+                "target_motion_model": target_motion_model,
+                "depth_noise_base": 0.003,
+                "depth_noise_quad": 0.002,
+                "lateral_noise_base": 0.0005,
+                "lateral_noise_ang": 0.001,
+                "noise_scale": 1.0,
                 "prefer_velocity_heading": prefer_velocity_heading,
                 "velocity_heading_min_speed": 0.06,
                 "velocity_heading_filter_alpha": 0.30,
@@ -197,7 +202,8 @@ def generate_launch_description():
                 # ALIGN（rolling 为主，难情况原地回正）
                 "align_roll_speed": 0.15,
                 "align_lookahead": 0.12,
-                "align_insert_distance": 0.55,
+                "insert_distance": 0.55,
+                "backup_min_distance": 0.55,
                 "align_heading_tolerance": 0.02,
                 "align_yaw_rate_tolerance": 0.04,
                 "align_rolling_hold_cycles": 4,
@@ -210,7 +216,7 @@ def generate_launch_description():
                 "backup_converge_factor": 2.0,
                 "backup_heading_gate": 0.6,
                 # INSERT（固定直线，omega=0）
-                "insert_speed": 0.06,
+                "insert_speed_diff": 0.06,
                 "insert_stop_margin": 0.01,
                 "insert_speed_gain": 1.2,
                 "insert_abort_lateral": 0.03,
@@ -237,6 +243,9 @@ def generate_launch_description():
                 "control_period": 0.05,
                 "pose_filter_window": 10,
                 "pose_filter_min_samples": 3,
+                # 静止目标：关掉 LineEstimator（它拟合静止点云方向是退化的，
+                # 会把 dock 轴线带偏）。静止对接走 tag 航向 + SPLINE/ALIGN/INSERT。
+                "use_line_estimator": False,
                 # 轨迹拼接 + 滚动规划（100ms）
                 "path_mode": "quintic",
                 "planning_period": 0.10,
@@ -346,11 +355,11 @@ def generate_launch_description():
                 description="是否用后续二维码运动实时更新 odom 目标位置",
             ),
             DeclareLaunchArgument(
-                "freeze_duration",
-                default_value="3.0",
+                "target_motion_model",
+                default_value="static",
                 description=(
-                    "目标位姿冻结时长（s）。>0=锚定后平均该时长再整体锁死（静态目标去噪，推荐）；"
-                    "0.0=持续实时更新（仅移动目标用，静态目标会暴露二维码航向噪声）"
+                    "目标运动模型：static=距离相关置信度卡尔曼（越近权重越大，"
+                    "无硬冻结）；moving=实时跟踪 + 速度估计与短时外推"
                 ),
             ),
             DeclareLaunchArgument(

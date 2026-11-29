@@ -121,7 +121,10 @@ class DockingParams:
     # ALIGN（rolling 为主，难情况原地回正）
     align_roll_speed: float = 0.15
     align_lookahead: float = 0.12
-    align_insert_distance: float = 0.55
+    # INSERT（匀速直线）入口距离：距 dock 该距离内且对准就锁 dock 进直线压入。
+    insert_distance: float = 0.55
+    # 倒车恢复阈值：距 dock 小于该距离且横向偏差仍过大 -> 后退拉开再重来。
+    backup_min_distance: float = 0.55
     align_heading_tolerance: float = 0.02
     align_yaw_rate_tolerance: float = 0.04
     align_rolling_hold_cycles: int = 4
@@ -171,7 +174,8 @@ class DockingParams:
     lookahead_filter_alpha: float = 0.40      # lookahead 距离一阶低通
 
     # INSERT（固定直线，omega=0）
-    insert_speed: float = 0.06
+    # 速度差值：匀速直线对接时自车比目标快的量（静止目标=自车速度本身）。
+    insert_speed_diff: float = 0.06
     insert_stop_margin: float = 0.01
     insert_speed_gain: float = 1.2
     insert_abort_lateral: float = 0.03
@@ -191,9 +195,13 @@ class DockingParams:
     line_active_max_std: float = 0.08     # 方向 std 低于此才启用直线跟踪（rad）
     line_track_lateral: float = 0.04      # 进入/保持 LINE_TRACK 的横向容差（m）
     line_track_heading: float = 0.06      # 进入/保持 LINE_TRACK 的航向容差（rad）
-    line_track_entry_distance: float = 0.20  # 距 dock 该距离内且对准才锁线进匀速 INSERT（m）
-    moving_speed_margin: float = 0.02     # 匀速对接时自车比目标快的余量（m/s）
     moving_speed_gain: float = 0.30       # 沿轴距离的比例增益（m/s per m）
+
+    # 航向“可信直线”估计：静止目标慢速一阶低通，把 ArUco 航向的 OU 噪声平均掉，
+    # 得到稳定轴线（位置仍实时）；移动目标快速跟踪真实航向变化
+    # （LineEstimator 收敛后由其接管，此估计只在早期接近阶段兜底）。
+    trusted_heading_alpha_static: float = 0.05    # 静止目标航向低通系数（越小越稳）
+    trusted_heading_alpha_moving: float = 0.50    # 移动目标航向低通系数（快速跟踪）
 
 
 @dataclass
@@ -280,6 +288,7 @@ class DockingAlgorithm:
         self._line_active = False        # 目标正在走直线且方向可用 -> 用线算 dock/axis
         self._line_converged = False     # 直线方向已收敛 -> 可锁线进匀速对接
         self._target_speed = 0.0         # 目标速度（m/s）
+        self._heading_est = None         # 稳定航向估计（“可信直线”方向）
 
     def reset(self):
         self.phase = WAITING
@@ -308,6 +317,7 @@ class DockingAlgorithm:
         self._line_active = False
         self._line_converged = False
         self._target_speed = 0.0
+        self._heading_est = None
 
     def update(self, ego, target, target_twist=(0.0, 0.0),
                ego_yaw_rate=0.0, dt=0.05):
@@ -345,6 +355,7 @@ class DockingAlgorithm:
             return ControlResult(WAITING, 0.0, 0.0, 0.0, 0.0, 0.0)
 
         self._target_speed = math.hypot(target_twist[0], target_twist[1])
+        self._update_heading_estimate(target)
         if p.use_line_estimator:
             self._line_est.add_position(target.x, target.y, self._time)
             self._line_est.add_heading(target.yaw, self._time)
@@ -442,10 +453,15 @@ class DockingAlgorithm:
                 line_yaw,
             )
         else:
+            th = (
+                self._heading_est
+                if self._heading_est is not None
+                else target.yaw
+            )
             dock = Pose2D(
-                target.x - p.desired_center_distance * math.cos(target.yaw),
-                target.y - p.desired_center_distance * math.sin(target.yaw),
-                target.yaw,
+                target.x - p.desired_center_distance * math.cos(th),
+                target.y - p.desired_center_distance * math.sin(th),
+                th,
             )
             ax = math.cos(dock.yaw)
             ay = math.sin(dock.yaw)
@@ -459,6 +475,26 @@ class DockingAlgorithm:
         self.remaining = (dock.x - ego.x) * ax + (dock.y - ego.y) * ay
         self.lateral = ax * (ego.y - dock.y) - ay * (ego.x - dock.x)
         self.heading = wrap_angle(dock.yaw - ego.yaw)
+
+    def _update_heading_estimate(self, target):
+        """稳定航向估计（“可信直线”方向）。
+
+        静止目标：慢速一阶低通，把 ArUco 航向的 OU 噪声平均掉，得到稳定轴线
+        （dock 位置仍实时跟 target，只把方向做慢速收敛）；
+        移动目标：快速跟踪真实航向变化，LineEstimator 收敛后由其接管。
+        """
+        p = self.params
+        alpha = (
+            p.trusted_heading_alpha_moving
+            if self._target_speed >= 0.05
+            else p.trusted_heading_alpha_static
+        )
+        if self._heading_est is None:
+            self._heading_est = target.yaw
+        else:
+            self._heading_est = wrap_angle(
+                self._heading_est
+                + alpha * wrap_angle(target.yaw - self._heading_est))
 
     def _update_line_state(self, target):
         """根据 LineEstimator 输出决定是否启用直线跟踪（目标在动且走直线）。"""
@@ -516,7 +552,7 @@ class DockingAlgorithm:
         p = self.params
         if abs(self.lateral) <= p.backup_lateral_trigger:
             return False
-        available = self.remaining - p.align_insert_distance
+        available = self.remaining - p.insert_distance
         required = p.backup_converge_factor * abs(self.lateral)
         return available < required
 
@@ -533,7 +569,7 @@ class DockingAlgorithm:
 
         if self.phase == APPROACH:
             if self.remaining <= p.standoff_offset + p.align_entry_distance:
-                self._lock = self.dock  # 锁定 dock/轴线，避免二维码抖动移动直线
+                # ALIGN 期间继续实时观测目标，进入 INSERT 才锁 dock。
                 self.phase = ALIGN
                 self._align_hold = 0
             return
@@ -549,7 +585,7 @@ class DockingAlgorithm:
             # 离 dock 太近但横向偏差仍过大：差速底盘无法原地消除横向误差，
             # 前进又没空间——先后退拉开距离再重新接近。
             if (
-                self.remaining <= p.align_insert_distance
+                self.remaining <= p.backup_min_distance
                 and abs(self.lateral) > p.backup_lateral_trigger
             ):
                 self.phase = BACK_UP
@@ -561,13 +597,15 @@ class DockingAlgorithm:
                 + max(0.0, self.remaining) * math.tan(abs(self.heading))
             )
             ready = (
-                self.remaining <= p.align_insert_distance
+                self.remaining <= p.insert_distance
                 and abs(self.heading) <= p.align_heading_tolerance
                 and predicted_lateral <= p.align_handoff_drift_tolerance
                 and abs(ego_yaw_rate) <= p.align_yaw_rate_tolerance
             )
             self._align_hold = self._align_hold + 1 if ready else 0
             if self._align_hold >= p.align_rolling_hold_cycles:
+                # 进入匀速直线 INSERT：此刻锁定 dock/轴线，之后 omega=0 直走。
+                self._lock = self.dock
                 self.phase = INSERT
                 self._align_hold = 0
             return
@@ -618,7 +656,6 @@ class DockingAlgorithm:
                     <= p.standoff_offset + p.align_entry_distance
                     + p.spline_handoff_distance
                 ):
-                    self._lock = self.dock
                     self.phase = ALIGN
                     self._align_hold = 0
                 elif not self._spline_feasible:
@@ -627,9 +664,9 @@ class DockingAlgorithm:
             return
 
         if self.phase == LINE_TRACK:
-            # 目标停了/不直了 -> 回退到静态 ALIGN（重新锁当前 dock）。
+            # 目标停了/不直了 -> 回退到静态 ALIGN（继续实时观测，不锁）。
             if not self._line_active:
-                self._lock = self.dock
+                self._lock = None
                 self.phase = ALIGN
                 self._align_hold = 0
                 return
@@ -641,7 +678,7 @@ class DockingAlgorithm:
             if (
                 self._line_converged
                 and aligned
-                and self.remaining <= p.line_track_entry_distance
+                and self.remaining <= p.insert_distance
             ):
                 self._line_est.lock()
                 self._lock = None
@@ -650,7 +687,7 @@ class DockingAlgorithm:
                 return
             # 离 dock 太近但横向偏差大 -> 后退拉开再重来。
             if (
-                self.remaining <= p.align_insert_distance
+                self.remaining <= p.backup_min_distance
                 and abs(self.lateral) > p.backup_lateral_trigger
             ):
                 self.phase = BACK_UP
@@ -684,6 +721,7 @@ class DockingAlgorithm:
                 abs(self.lateral) > p.insert_abort_lateral
                 or abs(self.heading) > p.insert_abort_heading
             ):
+                self._lock = None
                 self.phase = ALIGN
                 self._align_hold = 0
                 return
@@ -709,6 +747,7 @@ class DockingAlgorithm:
                     self._line_est.unlock()
                     self.phase = LINE_TRACK
                 else:
+                    self._lock = None
                     self.phase = ALIGN
                 self._dock_hold = 0
             return
@@ -763,7 +802,7 @@ class DockingAlgorithm:
         need_inplace = (
             abs(self.heading) > p.align_inplace_heading_threshold
             or (
-                self.remaining <= p.align_insert_distance
+                self.remaining <= p.insert_distance
                 and abs(self.heading) > p.align_heading_tolerance
             )
         )
@@ -785,15 +824,15 @@ class DockingAlgorithm:
         )
 
         speed = p.align_roll_speed
-        # 接近 INSERT 入口时减速到 insert_speed。
+        # 接近 INSERT 入口时减速到 insert_speed_diff。
         speed = min(
             speed,
             math.sqrt(
-                2.0 * p.max_decel * max(0.0, self.remaining - p.align_insert_distance)
-                + p.insert_speed * p.insert_speed
+                2.0 * p.max_decel * max(0.0, self.remaining - p.insert_distance)
+                + p.insert_speed_diff * p.insert_speed_diff
             ),
         )
-        speed = max(speed, p.insert_speed)
+        speed = max(speed, p.insert_speed_diff)
         omega = (
             speed * 2.0 * math.sin(bearing_err) / max(1e-3, look)
             - p.yaw_rate_gain * ego_yaw_rate
@@ -977,7 +1016,7 @@ class DockingAlgorithm:
         return path[-1].x, path[-1].y
 
     def _spline_control(self, ego, ego_yaw_rate):
-        """沿拼接后的轨迹（样条 + 直线尾段）做纯追踪，接近接入点时减速到 insert_speed。"""
+        """沿拼接后的轨迹（样条 + 直线尾段）做纯追踪，接近接入点时减速到 insert_speed_diff。"""
         p = self.params
         look_desired = clamp(
             0.30 + 0.45 * abs(self._prev_linear),
@@ -1005,14 +1044,14 @@ class DockingAlgorithm:
             p.approach_speed,
             math.sqrt(
                 2.0 * p.max_decel * max(0.0, to_join - p.spline_end_margin)
-                + p.insert_speed * p.insert_speed
+                + p.insert_speed_diff * p.insert_speed_diff
             ),
         )
         # 曲率限速：弯太急就把速度压到车能转过来的范围。
         curv_speed = p.max_angular / max(
             1e-3, self._spline_max_curv * p.spline_curvature_margin)
         speed = min(speed, curv_speed)
-        speed = max(speed, p.insert_speed)
+        speed = max(speed, p.insert_speed_diff)
         if abs(bearing_err) > 0.9:
             speed = min(speed, 0.20)
         elif abs(bearing_err) > 0.6:
@@ -1030,7 +1069,7 @@ class DockingAlgorithm:
         p = self.params
         margin = max(0.0, self.remaining - p.insert_stop_margin)
         speed = min(
-            p.insert_speed,
+            p.insert_speed_diff,
             p.insert_speed_gain * margin,
             math.sqrt(2.0 * p.max_decel * margin),
         )
@@ -1046,7 +1085,7 @@ class DockingAlgorithm:
         p = self.params
         ax, ay = self.axis
         v_t = self._target_speed
-        v_entry = v_t + p.moving_speed_margin
+        v_entry = v_t + p.insert_speed_diff
         look = clamp(
             0.30 + 0.45 * abs(self._prev_linear),
             p.lookahead_min,
@@ -1065,7 +1104,7 @@ class DockingAlgorithm:
             p.approach_speed,
             math.sqrt(
                 2.0 * p.max_decel
-                * max(0.0, self.remaining - p.line_track_entry_distance)
+                * max(0.0, self.remaining - p.insert_distance)
                 + v_entry * v_entry
             ),
         )
@@ -1086,8 +1125,8 @@ class DockingAlgorithm:
         p = self.params
         speed = self._target_speed + clamp(
             p.moving_speed_gain * self.remaining,
-            -p.moving_speed_margin,
-            p.moving_speed_margin,
+            -p.insert_speed_diff,
+            p.insert_speed_diff,
         )
         speed = max(0.0, speed)
         self.carrot = (self.dock.x, self.dock.y)
